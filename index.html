@@ -1,0 +1,337 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Commissions QA - Transactions Viewer</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  body { margin:0; font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Arial, Noto Sans; }
+  .container { max-width: 1100px; margin: 0 auto; padding: 24px; }
+  .glass { background: rgba(255,255,255,0.08); border: 1px solid rgba(255,255,255,0.15); border-radius: 16px; box-shadow: 0 10px 30px rgba(0,0,0,0.3); backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px); }
+  .muted { opacity: .7; }
+  .card { padding: 18px; }
+  .row { display:grid; gap:16px; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); }
+  .btn { padding: 10px 14px; border-radius: 12px; border: 1px solid rgba(255,255,255,.2); background: rgba(16,185,129,.9); color: white; cursor: pointer; }
+  .btn.secondary { background: rgba(255,255,255,.12); color: #e5e7eb; }
+  table { width:100%; border-collapse: collapse; font-size: .9rem; }
+  th, td { padding: 10px 12px; white-space: nowrap; }
+  thead th { position: sticky; top: 0; background: rgba(255,255,255,.12); }
+  tbody tr:nth-child(odd) { background: rgba(255,255,255,.05); }
+  code { background: rgba(0,0,0,.25); padding: 2px 6px; border-radius: 6px; }
+  .pill { background: rgba(255,255,255,.12); padding: 2px 8px; border-radius: 999px; border: 1px solid rgba(255,255,255,.2); font-size:.75rem; }
+</style>
+</head>
+<body>
+<div id="root"></div>
+
+<script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+<script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+
+<script>
+  const {useEffect,useMemo,useState} = React;
+
+  const hasWindow = typeof window !== "undefined";
+  const safeLocalStorage = {
+    getItem(k){ try{ return hasWindow && window.localStorage ? window.localStorage.getItem(k) : null }catch(e){ return null } },
+    setItem(k,v){ try{ if(hasWindow && window.localStorage) window.localStorage.setItem(k,v) }catch(e){} }
+  };
+
+  function entriesToObject(a){ const o={}; (a||[]).forEach(h=>{ if(h&&h.name) o[h.name]=h.value }); return o }
+
+  const INSTANCES = Object.freeze({
+    dev2: Object.freeze({
+      label:"Dev2",
+      baseUrl:"https://eo267vmdca8ft3r.m.pipedream.net",
+      headers:[
+        {name:"Accept",value:"application/vnd.api+json"},
+      ],
+      queryKey:"oid",
+      arrayPath:"data"
+    })
+  });
+
+  function getByPath(obj,path){ if(!path) return obj; return String(path).split(".").reduce((acc,key)=>(acc&&acc[key]!==undefined?acc[key]:undefined),obj) }
+
+  function flatten(obj,prefix=""){
+    const out={};
+    Object.entries(obj||{}).forEach(([k,v])=>{
+      const key = prefix ? prefix+"."+k : k;
+      if(v && typeof v==="object" && !Array.isArray(v)){ Object.assign(out, flatten(v,key)) } else { out[key]=v }
+    });
+    return out;
+  }
+
+  function detectTransactionsArray(json){
+    if(!json) return null;
+    if(Array.isArray(json) && json.length && typeof json[0]==="object") return json;
+    for(const k of ["transactions","volumes","items","results","data"]){
+      const val=json[k];
+      if(Array.isArray(val) && val.length && typeof val[0]==="object") return val;
+      if(val && typeof val==="object"){
+        for(const kk of ["transactions","volumes","items"]){
+          const nested=val[kk];
+          if(Array.isArray(nested) && nested.length && typeof nested[0]==="object") return nested;
+        }
+      }
+    }
+    const q=[json];
+    const cand=new Set(["transaction_id","transactionId","pqv","cv","item_id","oid"]);
+    while(q.length){
+      const n=q.shift();
+      if(!n || typeof n!=="object") continue;
+      for(const v of Object.values(n)){
+        if(Array.isArray(v) && v.length && typeof v[0]==="object"){
+          const keys=Object.keys(v[0]||{});
+          const score=keys.reduce((acc,k)=>acc+(cand.has(k)?1:0),0);
+          if(score>=2) return v;
+        } else if(v && typeof v==="object"){ q.push(v) }
+      }
+    }
+    return null;
+  }
+
+  function toCSV(rows){
+    if(!rows || !rows.length) return "";
+    const cols = Array.from(rows.reduce((set,r)=>{ Object.keys(r).forEach(k=>set.add(k)); return set }, new Set()));
+    const esc = v => { const s = v==null ? "" : String(v); return /[",\n]/.test(s) ? '"'+s.replace(/"/g,'""')+'"' : s };
+    const header = cols.map(esc).join(",");
+    const body = rows.map(r => cols.map(c => esc(r[c])).join(",")).join("\n");
+    return header+"\n"+body;
+  }
+
+  function download(filename,content,mime="text/plain"){
+    try{
+      const blob=new Blob([content],{type:mime});
+      const url=URL.createObjectURL(blob);
+      const a=document.createElement("a");
+      a.href=url; a.download=filename;
+      document.body.appendChild(a); a.click(); document.body.removeChild(a);
+      setTimeout(()=>URL.revokeObjectURL(url),0);
+    }catch(e){ console.error("Download failed:",e) }
+  }
+
+  const PT_TZ="America/Los_Angeles";
+  function normalizeOffset(s){ return String(s).replace(/([+-]\d{2})(\d{2})$/,(_,a,b)=>a+":"+b) }
+  function formatInTZ(date,timeZone){
+    try{
+      const fmt=new Intl.DateTimeFormat("en-US",{year:"numeric",month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",second:"2-digit",hour12:false,timeZone,timeZoneName:"short"});
+      return fmt.format(date).replace(",","")
+    }catch(e){ return date.toISOString() }
+  }
+  function deriveTimes(flatRow){
+    const out={};
+    const dtRaw = flatRow["attributes.transaction_datetime"] || flatRow["attributes.date"] || flatRow["transaction_datetime"];
+    if(!dtRaw) return out;
+    const dt = new Date(normalizeOffset(String(dtRaw)));
+    if(isNaN(dt.getTime())) return out;
+    const country = String(flatRow["attributes.country"] || flatRow["country"] || "").toUpperCase().trim();
+    out["derived.utc_time"] = formatInTZ(dt,"UTC");
+    out["derived.pt_time"] = formatInTZ(dt,PT_TZ);
+    if(country==="GRB" || country==="GBR"){
+      const plus8 = new Date(dt.getTime() + 8*3600*1000);
+      out["derived.grb_plus8_time"] = formatInTZ(plus8,"UTC") + " (+8h)";
+    }
+    return out;
+  }
+
+  function useErrorOverlay(){
+    useEffect(()=>{
+      function esc(x){ return String(x).replace(/[<>&]/g,s=>({"<":"&lt;",">":"&gt;","&":"&amp;"}[s])) }
+      function show(title,msg,stack){
+        try{
+          const id="cm_err_overlay";
+          let el=document.getElementById(id);
+          if(!el){ el=document.createElement("div"); el.id=id; document.body.appendChild(el) }
+          el.style.cssText="position:fixed;inset:0;background:rgba(0,0,0,.85);color:#fff;z-index:99998;padding:16px;overflow:auto;font:12px/1.4 ui-monospace,Menlo,Consolas,monospace";
+          el.innerHTML="<div><b>"+esc(title)+"</b></div><div>"+esc(msg||"")+"</div>"+(stack?"<div style='margin-top:8px'><pre>"+esc(stack)+"</pre></div>":"")+"<button id='cm_err_close' style='margin-top:12px'>Close</button>";
+          const btn=document.getElementById("cm_err_close"); if(btn) btn.onclick=function(){ el.remove() }
+        }catch(_){}
+      }
+      function onErr(e){ show("Global Error", e.message, (e.error&&e.error.stack)||"") }
+      function onRej(e){ const r=e&&e.reason; show("Unhandled Promise Rejection", (r&&r.message)||String(r), (r&&r.stack)||"") }
+      window.addEventListener("error",onErr);
+      window.addEventListener("unhandledrejection",onRej);
+      return ()=>{ window.removeEventListener("error",onErr); window.removeEventListener("unhandledrejection",onRej) }
+    },[])
+  }
+
+  function App(){
+    useErrorOverlay();
+
+    const [instanceKey,setInstanceKey] = useState(()=>safeLocalStorage.getItem("cm_instance")||"dev2");
+    const instance = INSTANCES[instanceKey] || INSTANCES.dev2;
+    useEffect(()=>{ safeLocalStorage.setItem("cm_instance",instanceKey) },[instanceKey]);
+
+    const [orderId,setOrderId] = useState(()=>safeLocalStorage.getItem("cm_last_order_id")||"");
+    const [loading,setLoading] = useState(false);
+    const [error,setError] = useState("");
+    const [raw,setRaw] = useState(null);
+    const [transactions,setTransactions] = useState([]);
+    const [filter,setFilter] = useState("");
+    const [sortCol,setSortCol] = useState("");
+    const [sortDir,setSortDir] = useState("asc");
+    useEffect(()=>{ safeLocalStorage.setItem("cm_last_order_id",orderId) },[orderId]);
+
+    const requestPreview = useMemo(()=>{
+      try{
+        const hdrs = entriesToObject(instance.headers);
+        const u = new URL(instance.baseUrl);
+        if(orderId) u.searchParams.set(instance.queryKey, orderId);
+        u.searchParams.set("showDetails","true");
+        return { url:u.toString(), method:"GET", headers:hdrs }
+      }catch(e){ return { error:String(e) } }
+    },[instance,orderId]);
+
+    async function fetchData(){
+      setError(""); setLoading(true); setRaw(null); setTransactions([]);
+      try{
+        const headers = entriesToObject(instance.headers);
+        const u = new URL(instance.baseUrl);
+        if(orderId) u.searchParams.set(instance.queryKey, orderId);
+        u.searchParams.set("showDetails","true");
+        const resp = await fetch(u.toString(), { method:"GET", headers });
+        const text = await resp.text();
+        let json;
+        try{ json = JSON.parse(text) }catch(e){ throw new Error("Non-JSON response (status "+resp.status+"):\\n"+text.slice(0,1000)) }
+        setRaw(json);
+        const arr = instance.arrayPath ? getByPath(json, instance.arrayPath) : detectTransactionsArray(json);
+        if(!Array.isArray(arr)) throw new Error("Could not find transactions array at 'data'.");
+        setTransactions(arr.map(r=>{ const flat=flatten(r); return Object.assign({}, flat, deriveTimes(flat)) }));
+      }catch(e){ setError(String(e&&e.message?e.message:e)) } finally { setLoading(false) }
+    }
+
+    const columns = useMemo(()=>{
+      const set = new Set();
+      transactions.slice(0,50).forEach(r=>Object.keys(r).forEach(k=>set.add(k)));
+      const cols = Array.from(set);
+      ["derived.utc_time","derived.pt_time","derived.grb_plus8_time"].reverse().forEach(k=>{
+        const i = cols.indexOf(k); if(i>-1){ cols.splice(i,1); cols.unshift(k) }
+      });
+      return cols;
+    },[transactions]);
+
+    const filtered = useMemo(()=>{
+      const q = filter.trim().toLowerCase();
+      let out = transactions;
+      if(q) out = out.filter(r=>Object.values(r).some(v=>String((v==null?"":v)).toLowerCase().includes(q)));
+      if(sortCol){
+        out = out.slice().sort((a,b)=>{
+          const va=a[sortCol], vb=b[sortCol];
+          if(va==null&&vb==null) return 0;
+          if(va==null) return sortDir==="asc" ? -1 : 1;
+          if(vb==null) return sortDir==="asc" ? 1 : -1;
+          const na=parseFloat(va), nb=parseFloat(vb);
+          if(!Number.isNaN(na)&&!Number.isNaN(nb)) return sortDir==="asc" ? na-nb : nb-na;
+          return sortDir==="asc" ? String(va).localeCompare(String(vb)) : String(vb).localeCompare(String(va));
+        });
+      }
+      return out;
+    },[transactions,filter,sortCol,sortDir]);
+
+    const totals = useMemo(()=>{
+      let pqv=0, cv=0;
+      for(const r of filtered){
+        const a=parseFloat(r["attributes.pqv"]); if(!isNaN(a)) pqv+=a;
+        const b=parseFloat(r["attributes.cv"]); if(!isNaN(b)) cv+=b;
+      }
+      return { pqv, cv }
+    },[filtered]);
+
+    return React.createElement(
+      "div",
+      {className:"min-h-screen",style:{position:"relative",color:"#e5e7eb",overflow:"hidden"}},
+      React.createElement("div",{style:{position:"absolute",inset:0,background:"radial-gradient(1200px 600px at 10% 0%, rgba(56,189,248,0.18), transparent), radial-gradient(1200px 600px at 100% 100%, rgba(139,92,246,0.18), transparent), #0b1020"}}),
+      React.createElement("div",{className:"container",style:{position:"relative",zIndex:1}},
+        React.createElement("header",{className:"glass",style:{padding:"12px 16px",display:"flex",alignItems:"center",justifyContent:"space-between"}},
+          React.createElement("h1",{style:{margin:0,fontSize:"1.6rem"}},"Commissions QA - Transactions Viewer"),
+          React.createElement("div",{className:"muted",style:{fontSize:".85rem"}},"Locked to Dev2 - Simple Mode")
+        ),
+        React.createElement("div",{className:"row",style:{marginTop:8}},
+          React.createElement("section",{className:"glass card"},
+            React.createElement("h3",null,"Target Instance"),
+            React.createElement("label",null,"Environment"),
+            React.createElement("select",{value:instanceKey,onChange:e=>setInstanceKey(e.target.value),disabled:true,style:{width:"100%",padding:"10px 12px",borderRadius:12,border:"1px solid rgba(255,255,255,.15)",background:"rgba(0,0,0,.25)",color:"#e5e7eb"}},
+              React.createElement("option",{value:"dev2"},"Dev2 (dev2.commissions.discoverpeach.com)")
+            ),
+            React.createElement("div",{className:"muted",style:{marginTop:8,fontSize:".9rem"}},"This page is intentionally simplified. Config is locked to Dev2.")
+          ),
+          React.createElement("section",{className:"glass card"},
+            React.createElement("h3",null,"Lookup"),
+            React.createElement("div",null,
+              React.createElement("label",null,"Order Name"),
+              React.createElement("input",{value:orderId,onChange:e=>setOrderId(e.target.value),placeholder:"e.g., CS#1330",style:{width:"100%",padding:"10px 12px",borderRadius:12,border:"1px solid rgba(255,255,255,.15)",background:"rgba(0,0,0,.25)",color:"#e5e7eb"}}),
+              React.createElement("div",{style:{marginTop:8,display:"flex",gap:8,flexWrap:"wrap"}},
+                React.createElement("button",{className:"btn",onClick:fetchData,disabled:loading},loading?"Fetching...":"Fetch Transactions"),
+                React.createElement("button",{className:"btn secondary",onClick:()=>{ if(!transactions.length) return; const csv=toCSV(transactions); download("transactions_"+(orderId||"unknown")+".csv",csv,"text/csv") },disabled:!transactions.length},"Download CSV")
+              )
+            ),
+            requestPreview&&requestPreview.url?React.createElement("details",{style:{marginTop:8}},
+              React.createElement("summary",{className:"muted",style:{cursor:"pointer"}},"Show request preview"),
+              React.createElement("pre",{style:{marginTop:8,background:"rgba(0,0,0,.25)",padding:12,borderRadius:12,overflow:"auto"}},JSON.stringify(requestPreview,null,2))
+            ):null,
+            React.createElement("details",{style:{marginTop:8}},
+              React.createElement("summary",{className:"muted",style:{cursor:"pointer"}},"Or paste a JSON response (no network)"),
+              React.createElement("textarea",{style:{marginTop:8,width:"100%",height:160,padding:12,borderRadius:12,border:"1px solid rgba(255,255,255,.15)",background:"rgba(0,0,0,.25)",color:"#e5e7eb",fontFamily:"ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', 'Courier New', monospace",fontSize:12},placeholder:"Paste JSON here to render without fetching",onChange:e=>{ const val=e.target.value; if(!val||!val.trim()){ setError(""); return } try{ const json=JSON.parse(val); setRaw(json); const arr=instance.arrayPath?getByPath(json,instance.arrayPath):detectTransactionsArray(json); if(!Array.isArray(arr)) throw new Error("Unable to find transactions array in pasted JSON"); setTransactions(arr.map(r=>{ const flat=flatten(r); return Object.assign({},flat,deriveTimes(flat)) })); setError("") }catch(err){ setError("Invalid JSON pasted: "+(err&&err.message?err.message:String(err))) } }}),
+              React.createElement("p",{className:"muted",style:{marginTop:6,fontSize:".85rem"}},"Useful when CORS blocks browser requests.")
+            )
+          )
+        ),
+        error?React.createElement("section",{className:"glass card",style:{color:"#fecaca"}},
+          React.createElement("h3",null,"Error"),
+          React.createElement("pre",{style:{whiteSpace:"pre-wrap"}},error)
+        ):null,
+        React.createElement("section",{className:"glass card"},
+          React.createElement("div",{style:{display:"flex",gap:12,alignItems:"center",justifyContent:"space-between",flexWrap:"wrap"}},
+            React.createElement("div",null,
+              React.createElement("h3",null,"Transactions"),
+              React.createElement("div",{className:"muted",style:{fontSize:".9rem"}},transactions.length?String(transactions.length)+" row(s)":"No data yet.")
+            ),
+            React.createElement("div",null,
+              React.createElement("input",{placeholder:"Filter...",value:filter,onChange:e=>setFilter(e.target.value),style:{width:240,padding:"10px 12px",borderRadius:12,border:"1px solid rgba(255,255,255,.15)",background:"rgba(0,0,0,.25)",color:"#e5e7eb"}})
+            )
+          ),
+          React.createElement("div",{style:{marginTop:8,display:"flex",gap:8,flexWrap:"wrap"}},
+            React.createElement("div",{className:"pill"},"Rows: ",React.createElement("strong",null,filtered.length)),
+            React.createElement("div",{className:"pill"},"Sum PQV: ",React.createElement("strong",null,totals.pqv.toFixed(2))),
+            React.createElement("div",{className:"pill"},"Sum CV: ",React.createElement("strong",null,totals.cv.toFixed(2)))
+          ),
+          React.createElement("div",{style:{marginTop:8,overflow:"auto"}},
+            React.createElement("table",null,
+              React.createElement("thead",null,
+                React.createElement("tr",null,
+                  columns.map(c=>React.createElement("th",{key:c,style:{textAlign:"left",cursor:"pointer"},onClick:()=>{ if(sortCol===c){ setSortDir(sortDir==="asc"?"desc":"asc") } else { setSortCol(c); setSortDir("asc") } setSortCol(c) }},React.createElement("span",null,c)," ",sortCol===c?React.createElement("span",{className:"muted"},sortDir==="asc"?"^":"v"):null))
+                )
+              ),
+              React.createElement("tbody",null,
+                filtered.map((r,idx)=>React.createElement("tr",{key:idx},
+                  columns.map(c=>{
+                    const val=r[c];
+                    const s=val==null?"":String(val);
+                    let cell;
+                    if(c==="attributes.transaction_type") cell=React.createElement("span",{className:"pill"},s);
+                    else if(c==="attributes.pqv"||c==="attributes.cv"){ const num=parseFloat(s); cell=isNaN(num)?React.createElement("code",null,s):React.createElement("code",null,num.toFixed(2)) }
+                    else if(c==="id"||c==="attributes.item_id"||c==="relationships.stylist.data.id") cell=React.createElement("code",null,s);
+                    else if(c.indexOf("derived.")===0) cell=React.createElement("code",null,s);
+                    else cell=s;
+                    return React.createElement("td",{key:c,title:s},cell)
+                  })
+                )),
+                !filtered.length?React.createElement("tr",null,React.createElement("td",{colSpan:columns.length||1,style:{textAlign:"center",padding:24},className:"muted"},"No rows to display.")):null
+              )
+            )
+          )
+        ),
+        raw?React.createElement("section",{className:"glass card"},
+          React.createElement("h3",null,"Raw JSON"),
+          React.createElement("pre",{style:{background:"rgba(0,0,0,.25)",padding:12,borderRadius:12,overflow:"auto",fontSize:12}},JSON.stringify(raw,null,2))
+        ):null,
+        React.createElement("footer",{className:"muted",style:{fontSize:".85rem",marginTop:8}},"Tip: If the browser blocks the request due to CORS, paste JSON above or use a small proxy endpoint to call the Commissions API.")
+      )
+    );
+  }
+
+  const root = ReactDOM.createRoot(document.getElementById("root"));
+  root.render(React.createElement(App));
+</script>
+</body>
+</html>
